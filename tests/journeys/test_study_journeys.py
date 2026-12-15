@@ -25,6 +25,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.verification.environment import isolated_environment
 from scripts.verification.reference import compare_reference
+from tests.support.library import _create_snapshot
 from tests.support.native_store_fixture import (
     NOTEBOOK,
     PAGE_IDS,
@@ -80,10 +81,13 @@ class StudyCLI:
         arguments: list[str],
         *,
         snapshot: str | None = None,
+        fields: str | None = None,
         error: str | None = None,
         pages: list[int] | None = None,
     ) -> dict[str, Any]:
         prefix = ["--expect-snapshot", snapshot] if snapshot else []
+        if fields is not None:
+            prefix.extend(["--fields", fields])
         result = subprocess.run(
             [str(self.executable), *prefix, *arguments],
             cwd=self.cwd,
@@ -548,6 +552,139 @@ def _compare_schema_page(
         background_page=page,
         pixel_tolerance=0.1,
     )
+
+
+def test_captured_cli_search_snippet_keeps_unicode_casefold_match_and_cache_readonly(
+    study_cli: StudyCLI,
+) -> None:
+    source = _create_snapshot(study_cli.root / "generated-view").library_dir
+    long_text = "ß" * 250 + " MATCH unicode-offset-marker " + "tail " * 30
+    with sqlite3.connect(source / "Databases" / "fts.sqlite") as database:
+        database.execute(
+            "INSERT INTO annotation_text_content "
+            "(text_id, page_id, text, engine_type, priority) VALUES (?, ?, ?, ?, ?)",
+            (900, "page-02", long_text, "generated-engine", "primary"),
+        )
+
+    capture = study_cli.sync(source)
+    before = _preserved(source, capture)
+    folder = study_cli.call(["--verbose", "ls", "--folder", "Shared A/Nested"])
+    assert folder["snapshot"] == capture["snapshot_id"]
+    resolved = study_cli.call(
+        ["--verbose", "info", "Shared A/Nested/quote ' ; DROP TABLE documents;--"]
+    )
+    assert resolved["id"] == "doc-hostile"
+    assert resolved["snapshot"] == capture["snapshot_id"]
+    pages = study_cli.call(["--verbose", "pages", "doc-hostile"])
+    assert pages["pages"][0]["id"] == "page-02"
+    assert pages["snapshot"] == capture["snapshot_id"]
+    read = study_cli.call(
+        ["--verbose", "read", "doc-hostile", "--page", "1", "--source", "handwriting"],
+        pages=[1],
+    )
+    assert any(part["text"] == long_text for part in read["pages"][0]["parts"])
+    assert read["snapshot"] == capture["snapshot_id"]
+    search = study_cli.call(
+        [
+            "--verbose",
+            "search",
+            "MATCH",
+            "--notebook",
+            "doc-hostile",
+            "--source",
+            "handwriting",
+        ],
+    )
+    assert len(search["hits"]) == 1
+    assert "MATCH" in search["hits"][0]["text"]
+    assert search["hits"][0]["snippet"] is True
+    assert search["snapshot"] == capture["snapshot_id"]
+
+    _assert_preserved(study_cli, source, capture, before)
+
+
+@pytest.mark.parametrize(
+    ("pdf_rotation", "turns", "cropped", "origin_x"),
+    [
+        (90, 0, False, 0),
+        (180, 0, False, 0),
+        (270, 0, False, 10),
+        (0, 0, True, 0),
+        (0, 1, False, 0),
+        (0, 2, False, 0),
+        (0, 3, False, 0),
+        (90, 1, True, 0),
+        (270, 1, True, 10),
+    ],
+)
+def test_native_bundle_and_export_align_ink_with_crop_and_rotation(
+    generated_source: tuple[Path, GeneratedNativeStore],
+    study_cli: StudyCLI,
+    pdf_rotation: int,
+    turns: int,
+    cropped: bool,
+    origin_x: int,
+) -> None:
+    source, store = generated_source
+    store.close()
+    if turns:
+        # Field 1 is the quarter-turn enum. Field 2 holds write metadata.
+        with sqlite3.connect(source / "Databases" / "projection.sqlite") as db:
+            db.execute("ALTER TABLE pages ADD COLUMN lww_rotation BLOB")
+            db.execute("UPDATE pages SET lww_rotation = X'12020801'")
+            db.execute(
+                "UPDATE pages SET lww_rotation = ? WHERE id = ?",
+                (bytes((8, turns, 18, 2, 8, 1)), PAGE_IDS[0]),
+            )
+    attachment = source / "Attachments" / "generated.pdf"
+    width, height = (180, 240) if pdf_rotation in (90, 270) else (240, 180)
+    margin = 30 if cropped else 0
+    media = fitz.Rect(origin_x, 0, width + origin_x + margin, height + margin)
+    rotation = (pdf_rotation + 90 * turns) % 360
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=media.width, height=media.height)
+        page.set_mediabox(media)
+        if cropped:
+            page.set_cropbox(fitz.Rect(origin_x + 6, 17, origin_x + 6 + width, 17 + height))
+        crop = page.cropbox
+        page.draw_rect((5, 8, 19, 25), color=None, fill=(0, 1, 0))
+        page.set_rotation(pdf_rotation)
+        pdf.new_page(width=240, height=180)
+        pdf.save(attachment)
+        page = pdf[0]
+        page.set_rotation(rotation)
+        marker = fitz.Point(10, 12) * page.rotation_matrix
+        background = page.get_pixmap()
+    captured = study_cli.sync(source)
+    before = _preserved(source, captured)
+    snapshot = captured["snapshot_id"]
+    probe = study_cli.call(["pages", NOTEBOOK], fields="number,rotation", snapshot=snapshot)
+    assert probe["pages"][0] == {"number": 1, "rotation": 90 * turns}
+
+    ink_x, ink_y = [(60, 30), (150, 60), (180, 150), (30, 180)][turns]
+    bundle = study_cli.bundle([1], snapshot, output=study_cli.root / "bundle")
+    evidence = bundle["page_evidence"][0]
+    assert evidence["includes_handwriting"] is True
+    assert evidence["native_annotations"]["rendered_strokes"] == 1
+    rendered = fitz.Pixmap(evidence["image"])
+    assert (rendered.width, rendered.height) == (background.width, background.height)
+    assert background.pixel(ink_x, ink_y) == (255, 255, 255)
+    assert rendered.pixel(ink_x, ink_y) == (255, 0, 0)
+    assert background.pixel(int(marker.x), int(marker.y)) == (0, 255, 0)
+    assert rendered.pixel(int(marker.x), int(marker.y)) == (0, 255, 0)
+
+    output_pdf = study_cli.root / "rotated.pdf"
+    study_cli.call(
+        ["export", NOTEBOOK, "--pages", "1", "--output", str(output_pdf)],
+        snapshot=snapshot,
+        pages=[1],
+    )
+    with fitz.open(output_pdf) as pdf:
+        assert pdf[0].rotation == rotation
+        assert pdf[0].mediabox == media
+        assert pdf[0].cropbox == crop
+        assert pdf[0].get_pixmap().samples == rendered.samples
+    _assert_preserved(study_cli, source, captured, before)
 
 
 def test_study_export_discuss_edit_refresh_selected_pages(

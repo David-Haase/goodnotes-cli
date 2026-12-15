@@ -2,6 +2,11 @@
 
 ## Run verification
 
+Start with the [feature map](../features/verification.md) for a single behavior.
+Agents can follow [verify-goodnotes](../.agents/skills/verify-goodnotes/SKILL.md).
+The workflow adapts [Lauren Tan's pstack verification approach](https://github.com/cursor/plugins/blob/main/pstack/docs/guide/06-verify-and-ship.md)
+to the existing CLI. Pick the observable outcome first and retain evidence a reviewer can reproduce.
+
 | Goal | Command |
 | --- | --- |
 | Generated acceptance suites | `uv run --locked python scripts/verify.py` |
@@ -137,8 +142,18 @@ Exercise combinations of disconnected/repeated points, open/closed paths, curves
 
 ## What the evidence establishes
 
-Generated journeys test selected-page retrieval across edits, page movement/deletion, stale snapshots, artifact expiry, and unavailable native evidence. The schema matrix compares observed object layouts with independent references; omission controls must fail their region. See [study journeys](../tests/journeys/test_study_journeys.py) and [reference checks](../tests/verification/test_verification_reference.py).
+Generated journeys cover catalog navigation, Unicode search excerpts, selected-page retrieval across edits, page movement/deletion, stale snapshots, artifact expiry, and unavailable native evidence. Crop and rotation cases check the page boxes, rendered ink and background positions, and agreement between the bundle and exported PDF. The schema matrix compares observed object layouts with independent references. Omission controls must fail their region. See [study journeys](../tests/journeys/test_study_journeys.py) and [reference checks](../tests/verification/test_verification_reference.py).
 
 Generated references test geometry against independent drawings. They do not establish universal Goodnotes compatibility, full native fidelity, general study-answer accuracy, or fresh iPad/TCC acceptance. iPad/TCC remains manual and `unverified`.
 
 Journey metrics include numbered journeys, duration, call counts, stdout byte counts, and sanitized command/page selections. Receipts omit raw CLI responses, private names, and generated images. Preserve `annotation_status`, `image_source`, coverage, object counts, warnings, source labels, one-based pages, and unknown values when interpreting results.
+
+## Device evidence
+
+| Question | What would establish it? |
+| --- | --- |
+| Does a PDF display correctly on a particular screen? | Open a generated export in a PDF viewer on the named device or simulator. Check the page bounds, independently placed marks and orientation against the reference. Record the viewer and OS. This proves only that viewing path. |
+| Does reconstruction match a Goodnotes export? | Compare a pre-existing, frozen copy with its matching independent PDF via the [private corpus](#private-manifest-and-comparison-rules). Keep private files and screenshots out of logs and the repository. |
+| Did an iPad edit arrive on the Mac? | A person must confirm the same distinctive edit on the device and Mac. A matching inventory, simulator screenshot or successful generated sync cannot establish delivery. Leave this unverified without direct evidence. |
+
+Development checks never operate Goodnotes or capture a live Library. Any separately requested production capture follows the [file-copy workflow](architecture.md#refresh-and-read-lifecycle). Device observations and macOS permission prompts stay separate from the automated receipt.
