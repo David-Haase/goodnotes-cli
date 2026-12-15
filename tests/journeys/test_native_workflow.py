@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import select
-import signal
 import stat
 import subprocess
 import sys
@@ -305,17 +303,6 @@ def test_native_image_and_ink_keep_creation_order(
     assert _pixel(output, 65, 30)[:3] == expected_pixel
 
 
-def _watch_event(process: subprocess.Popen[str], *, timeout: float = 15) -> dict:
-    assert process.stdout is not None
-    ready, _, _ = select.select([process.stdout], [], [], timeout)
-    assert ready, "The watcher did not report an event before the deadline"
-    line = process.stdout.readline()
-    assert line, f"Watcher exited before reporting an event, return code {process.poll()}"
-    event = json.loads(line)
-    assert event.get("event") != "error", event
-    return event
-
-
 def test_native_reader_keeps_old_generation_until_render_finishes(
     generated_source: tuple[Path, GeneratedNativeStore],
     tmp_path: Path,
@@ -382,72 +369,3 @@ def test_native_reader_keeps_old_generation_until_render_finishes(
         if refresher is not None and refresher.poll() is None:
             refresher.kill()
             refresher.communicate(timeout=15)
-
-
-def test_watch_refreshes_native_wal_edits_moves_and_erasure_without_manual_sync(
-    generated_source: tuple[Path, GeneratedNativeStore], tmp_path: Path
-) -> None:
-    source, store = generated_source
-    environment = _environment(tmp_path)
-    watcher = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "goodnotes_cli",
-            "--verbose",
-            "watch",
-            "--library",
-            str(source),
-            "--interval",
-            "0.05",
-            "--debounce",
-            "0.05",
-        ],
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        ready = _watch_event(watcher)
-        assert ready["event"] == "ready"
-        first = tmp_path / "first.png"
-        _command(_native_render(1, first), environment)
-        assert _pixel(first, 60, 30)[:3] == (255, 0, 0)
-
-        # The writer remains open. These changes are committed to the native WAL,
-        # while the projection and PDF attachment stay unchanged.
-        store.write(_stroke(0, offset_y=110))
-        moved_event = _watch_event(watcher)
-        assert moved_event["event"] == "updated"
-        assert moved_event["snapshot_id"] != ready["snapshot_id"]
-        assert moved_event["capture_stats"]["cache_reused_files"] >= 2
-        moved = tmp_path / "moved.png"
-        moved_result = _command(_native_render(1, moved), environment)
-        assert moved_result["snapshot"] == moved_event["snapshot_id"]
-        assert _pixel(moved, 60, 30)[:3] == (255, 255, 255)
-        assert _pixel(moved, 60, 90)[:3] == (255, 0, 0)
-
-        store.write(_stroke(0, erased=True))
-        erased_event = _watch_event(watcher)
-        assert erased_event["event"] == "updated"
-        erased = tmp_path / "erased.png"
-        erased_result = _command(_native_render(1, erased), environment)
-        assert erased_result["native_annotations"]["erased_objects"] == 1
-        assert erased_result["native_annotations"]["rendered_strokes"] == 0
-        assert erased_result["includes_handwriting"] is False
-        assert _pixel(erased, 60, 30)[:3] == (255, 255, 255)
-        assert _pixel(erased, 60, 90)[:3] == (255, 255, 255)
-        generations = [
-            path
-            for path in (tmp_path / "cache" / "snapshots").iterdir()
-            if path.is_dir() and not path.name.startswith(".")
-        ]
-        assert len(generations) == 1
-    finally:
-        watcher.send_signal(signal.SIGINT)
-        stdout, stderr = watcher.communicate(timeout=15)
-        assert watcher.returncode == 130, (watcher.returncode, stdout, stderr)
-        assert stderr == ""
-        assert not list((tmp_path / "cache" / "snapshots").glob(".staging-*"))
-        assert not list((tmp_path / "scratch").iterdir())

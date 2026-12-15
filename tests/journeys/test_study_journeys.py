@@ -10,7 +10,9 @@ import fcntl
 import hashlib
 import json
 import os
+import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -557,7 +559,7 @@ def _compare_schema_page(
     )
 
 
-def test_study_standalone_snapshot_and_watched_cache_are_independent(study_cli: StudyCLI) -> None:
+def test_study_standalone_snapshot_and_active_cache_are_independent(study_cli: StudyCLI) -> None:
     cli = study_cli
     source = _create_snapshot(cli.root / "generated-view").library_dir
     before = _manifest(source)
@@ -583,20 +585,121 @@ def test_study_standalone_snapshot_and_watched_cache_are_independent(study_cli: 
     with sqlite3.connect(source / projection) as database:
         database.execute("UPDATE documents SET name = 'After edit' WHERE id = 'doc-a'")
     edited = _manifest(source)
-    event = cli.call(
-        ["--verbose", "watch", "--library", str(source), "--iterations", "2", "--interval", "0.05"]
-    )
-    assert event["event"] == "ready"
-    assert event["iteration"] == 1
+    captured = cli.sync(source)
     arguments = ["tree", "--folder", "Shared A"]
-    active = cli.call(arguments, snapshot=event["snapshot_id"])
+    active = cli.call(arguments, snapshot=captured["snapshot_id"])
     archived = cli.call(arguments, sandbox=saved)
-    assert active["snapshot"] == event["snapshot_id"]
+    assert active["snapshot"] == captured["snapshot_id"]
     assert archived["snapshot"] != active["snapshot"]
     assert {row["id"]: row["name"] for row in active["items"]}["doc-a"] == "After edit"
     assert {row["id"]: row["name"] for row in archived["items"]}["doc-a"] == "same"
     assert _manifest(source) == edited
     assert _manifest(saved) == frozen
+
+
+def test_watch_refreshes_native_wal_edits_moves_and_erasure_without_manual_sync(
+    generated_source: tuple[Path, GeneratedNativeStore], study_cli: StudyCLI
+) -> None:
+    source, store = generated_source
+    cli = study_cli
+
+    def render(name: str, generation: str) -> tuple[dict[str, Any], fitz.Pixmap]:
+        output = cli.root / name
+        result = cli.call(
+            [
+                "render",
+                NOTEBOOK,
+                "--page",
+                "1",
+                "--layer",
+                "native",
+                "--dpi",
+                "72",
+                "--output",
+                str(output),
+            ],
+            snapshot=generation,
+            pages=[1],
+        )
+        assert result["snapshot"] == generation
+        return result, fitz.Pixmap(str(output))
+
+    def event() -> dict[str, Any]:
+        assert watcher.stdout is not None
+        ready, _, _ = select.select([watcher.stdout], [], [], 15)
+        assert ready, "The watcher did not report an event before the deadline"
+        line = watcher.stdout.readline()
+        assert line, f"Watcher exited before reporting an event, return code {watcher.poll()}"
+        cli.stdout_bytes += len(line.encode())
+        return json.loads(line)
+
+    watcher = subprocess.Popen(
+        [
+            str(cli.executable),
+            "--verbose",
+            "watch",
+            "--library",
+            str(source),
+            "--interval",
+            "0.05",
+            "--debounce",
+            "0.05",
+            "--iterations",
+            "600",
+        ],
+        env=cli.environment,
+        cwd=cli.cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    cli.requests.append({"command": "watch", "pages": []})
+    try:
+        ready = event()
+        assert ready["event"] == "ready"
+        _, first = render("first.png", ready["snapshot_id"])
+        assert first.pixel(60, 30)[:3] == (255, 0, 0)
+
+        # The writer remains open. These changes are committed to the native WAL,
+        # while the projection and PDF attachment stay unchanged.
+        store.write(_stroke(0, offset_y=110))
+        moved_event = event()
+        assert moved_event["event"] == "updated"
+        assert moved_event["snapshot_id"] != ready["snapshot_id"]
+        assert moved_event["capture_stats"]["cache_reused_files"] >= 2
+        _, moved = render("moved.png", moved_event["snapshot_id"])
+        assert moved.pixel(60, 30)[:3] == (255, 255, 255)
+        assert moved.pixel(60, 90)[:3] == (255, 0, 0)
+
+        store.write(_stroke(0, erased=True))
+        erased_event = event()
+        assert erased_event["event"] == "updated"
+        assert erased_event["snapshot_id"] != moved_event["snapshot_id"]
+        erased_result, erased = render("erased.png", erased_event["snapshot_id"])
+        assert erased_result["native_annotations"]["erased_objects"] == 1
+        assert erased_result["native_annotations"]["rendered_strokes"] == 0
+        assert erased_result["includes_handwriting"] is False
+        assert erased.pixel(60, 30)[:3] == (255, 255, 255)
+        assert erased.pixel(60, 90)[:3] == (255, 255, 255)
+        generations = [
+            path
+            for path in (cli.cache / "snapshots").iterdir()
+            if path.is_dir() and not path.name.startswith(".")
+        ]
+        assert len(generations) == 1
+    finally:
+        watcher.send_signal(signal.SIGINT)
+        try:
+            stdout, stderr = watcher.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            watcher.kill()
+            watcher.communicate()
+            raise
+    assert watcher.returncode == 130, (watcher.returncode, stdout, stderr)
+    assert stdout == ""
+    assert stderr == ""
+    assert not list((cli.cache / "snapshots").glob(".staging-*"))
+    assert not list(cli.scratch.iterdir())
 
 
 def test_study_pdf_fallback_and_registered_page_order(study_cli: StudyCLI) -> None:
@@ -611,6 +714,7 @@ def test_study_pdf_fallback_and_registered_page_order(study_cli: StudyCLI) -> No
     assert any("scan-pdfs" in step for step in detail["next_steps"])
     scan = cli.call(["scan-pdfs", *query], snapshot=snapshot)
     assert [(hit["page"], hit["source"]) for hit in scan["hits"]] == [(3, "pdf")]
+    assert "fallback" in scan["hits"][0]["text"]
     assert scan["scan_complete"] is True
     assert scan["coverage_complete"] is False
     assert {issue["page"] for issue in scan["extraction_issues"]} == {1, 2}

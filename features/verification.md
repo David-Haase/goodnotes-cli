@@ -10,7 +10,8 @@ These scenarios run in [generated acceptance](../docs/verification.md) against t
 
 | Behavior | Observable result | Pytest selector |
 | --- | --- | --- |
-| Schema, doctor, snapshot, watch and tree | The snapshot arguments match the command. Access checks and standalone capture leave no active cache. A bounded watch sees a later rename while the saved copy keeps the original name. | `tests/journeys/test_study_journeys.py::test_study_standalone_snapshot_and_watched_cache_are_independent` |
+| Schema, doctor, snapshot and tree | The snapshot arguments match the command. Access checks and standalone capture leave no active cache. A sync sees a later rename while the saved copy keeps the original name. | `tests/journeys/test_study_journeys.py::test_study_standalone_snapshot_and_active_cache_are_independent` |
+| Watch | Native WAL edits, movement and erasure reach new renders without manual sync. | `tests/journeys/test_study_journeys.py::test_watch_refreshes_native_wal_edits_moves_and_erasure_without_manual_sync` |
 | Scan PDFs, attach a PDF and export | Without an index, a scan finds the matching page and flags incomplete coverage. The annotated export preserves the requested order, warns that ink is unverified and refuses overwrite. | `tests/journeys/test_study_journeys.py::test_study_pdf_fallback_and_registered_page_order` |
 | Browse, resolve, read and search | The same snapshot serves the folder, document, page and handwriting hit. The excerpt keeps the match after Unicode expansion. | `tests/journeys/test_study_journeys.py::test_captured_cli_search_snippet_keeps_unicode_casefold_match_and_cache_readonly` |
 | Export, edit, refresh and bundle | The saved PDF stays unchanged. New page evidence reflects the edit. | `tests/journeys/test_study_journeys.py::test_study_export_discuss_edit_refresh_selected_pages` |
@@ -41,7 +42,6 @@ These target the checkout or the verification harness. A passing installed recei
 | Snapshot capture | The read-only copy and marker agree on the projection hash. Source bytes stay intact. | `tests/storage/test_snapshot.py::test_snapshot_copies_core_files_and_writes_marker_last` |
 | Interrupted sync | Clean up owned staging and retain the prior active pointer. | `tests/storage/test_cache.py::test_interrupted_capture_cleans_partial_staging_and_preserves_pointer` |
 | Concurrent readers | The old view survives while capture proceeds and publication waits. | `tests/storage/test_cache.py::test_old_reader_holds_snapshot_while_capture_progresses_and_publication_waits` |
-| Watch | Native WAL edits, movement and erasure reach new renders without manual sync. | `tests/journeys/test_native_workflow.py::test_watch_refreshes_native_wal_edits_moves_and_erasure_without_manual_sync` |
 | Explicit outputs | Reject writes into the source before mutation. | `tests/interface/test_source_output.py::test_synced_custom_source_rejects_explicit_visual_output_before_mutation` |
 | Managed outputs | Expiry leaves explicitly saved files intact. | `tests/journeys/test_storage_workflow.py::test_managed_expiry_preserves_explicitly_saved_outputs` |
 | Visual comparison controls | The same rule rejects missing or shifted ink, wrong pages and blank images. | `tests/verification/test_verification_reference.py::test_same_rule_rejects_missing_shifted_wrong_page_and_blank` |
