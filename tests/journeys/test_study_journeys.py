@@ -568,6 +568,7 @@ def test_captured_cli_search_snippet_keeps_unicode_casefold_match_and_cache_read
 
     capture = study_cli.sync(source)
     before = _preserved(source, capture)
+    cache_before = _manifest(study_cli.cache)
     folder = study_cli.call(["--verbose", "ls", "--folder", "Shared A/Nested"])
     assert folder["snapshot"] == capture["snapshot_id"]
     resolved = study_cli.call(
@@ -601,6 +602,7 @@ def test_captured_cli_search_snippet_keeps_unicode_casefold_match_and_cache_read
     assert search["snapshot"] == capture["snapshot_id"]
 
     _assert_preserved(study_cli, source, capture, before)
+    assert _manifest(study_cli.cache) == cache_before
 
 
 @pytest.mark.parametrize(
