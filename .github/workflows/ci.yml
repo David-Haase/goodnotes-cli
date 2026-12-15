@@ -43,6 +43,19 @@ jobs:
       - name: Check types
         run: uv run --locked ty check --error-on-warning src/goodnotes_cli tests scripts
 
+      - name: Check that the verification map selects real tests
+        run: |
+          awk -F'`' '
+            /^\| / && !/^\| (Behavior|---) / {
+              if (NF != 3 || $2 !~ /^tests\/.*\.py::test_/) {
+                print "Invalid pytest selector at line " NR > "/dev/stderr"
+                exit 1
+              }
+              print $2
+            }' features/verification.md > "$RUNNER_TEMP/selectors"
+          test -s "$RUNNER_TEMP/selectors"
+          uv run --locked python -m pytest --collect-only -q @"$RUNNER_TEMP/selectors"
+
   docs:
     name: Documentation checks
     runs-on: ubuntu-latest

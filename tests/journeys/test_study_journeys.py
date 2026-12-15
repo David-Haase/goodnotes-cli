@@ -10,7 +10,9 @@ import fcntl
 import hashlib
 import json
 import os
+import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -25,6 +27,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.verification.environment import isolated_environment
 from scripts.verification.reference import compare_reference
+from tests.support.library import _create_snapshot
 from tests.support.native_store_fixture import (
     NOTEBOOK,
     PAGE_IDS,
@@ -80,10 +83,16 @@ class StudyCLI:
         arguments: list[str],
         *,
         snapshot: str | None = None,
+        fields: str | None = None,
+        sandbox: Path | None = None,
         error: str | None = None,
         pages: list[int] | None = None,
     ) -> dict[str, Any]:
         prefix = ["--expect-snapshot", snapshot] if snapshot else []
+        if sandbox is not None:
+            prefix.extend(["--sandbox", str(sandbox)])
+        if fields is not None:
+            prefix.extend(["--fields", fields])
         result = subprocess.run(
             [str(self.executable), *prefix, *arguments],
             cwd=self.cwd,
@@ -548,6 +557,338 @@ def _compare_schema_page(
         background_page=page,
         pixel_tolerance=0.1,
     )
+
+
+def test_study_standalone_snapshot_and_active_cache_are_independent(study_cli: StudyCLI) -> None:
+    cli = study_cli
+    source = _create_snapshot(cli.root / "generated-view").library_dir
+    before = _manifest(source)
+    schema = cli.call(["schema", "snapshot"])
+    assert schema["command"] == "snapshot"
+    assert [arg["name"] for arg in schema["arguments"]] == ["library", "destination"]
+    access = cli.call(["doctor", "--access-only", "--library", str(source)])
+    assert access["scope"] == "filesystem-access"
+    assert Path(access["library"]).samefile(source)
+    assert not cli.cache.exists()
+
+    saved = cli.root / "saved"
+    capture = cli.call(["snapshot", str(source), str(saved)])
+    assert capture["status"] == "ready"
+    assert Path(capture["snapshot"]).samefile(saved)
+    assert not cli.cache.exists()
+    frozen = _manifest(saved)
+    projection = Path("Databases/projection.sqlite")
+    assert not (saved / "Library" / projection).samefile(source / projection)
+    assert _manifest(source) == before
+
+    # Only the generated writer edits the fixture between the two captures.
+    with sqlite3.connect(source / projection) as database:
+        database.execute("UPDATE documents SET name = 'After edit' WHERE id = 'doc-a'")
+    edited = _manifest(source)
+    captured = cli.sync(source)
+    arguments = ["tree", "--folder", "Shared A"]
+    active = cli.call(arguments, snapshot=captured["snapshot_id"])
+    archived = cli.call(arguments, sandbox=saved)
+    assert active["snapshot"] == captured["snapshot_id"]
+    assert archived["snapshot"] != active["snapshot"]
+    assert {row["id"]: row["name"] for row in active["items"]}["doc-a"] == "After edit"
+    assert {row["id"]: row["name"] for row in archived["items"]}["doc-a"] == "same"
+    assert _manifest(source) == edited
+    assert _manifest(saved) == frozen
+
+
+def test_watch_refreshes_native_wal_edits_moves_and_erasure_without_manual_sync(
+    generated_source: tuple[Path, GeneratedNativeStore], study_cli: StudyCLI
+) -> None:
+    source, store = generated_source
+    cli = study_cli
+
+    def render(name: str, generation: str) -> tuple[dict[str, Any], fitz.Pixmap]:
+        output = cli.root / name
+        result = cli.call(
+            [
+                "render",
+                NOTEBOOK,
+                "--page",
+                "1",
+                "--layer",
+                "native",
+                "--dpi",
+                "72",
+                "--output",
+                str(output),
+            ],
+            snapshot=generation,
+            pages=[1],
+        )
+        assert result["snapshot"] == generation
+        return result, fitz.Pixmap(str(output))
+
+    def event() -> dict[str, Any]:
+        assert watcher.stdout is not None
+        ready, _, _ = select.select([watcher.stdout], [], [], 15)
+        assert ready, "The watcher did not report an event before the deadline"
+        line = watcher.stdout.readline()
+        assert line, f"Watcher exited before reporting an event, return code {watcher.poll()}"
+        cli.stdout_bytes += len(line.encode())
+        return json.loads(line)
+
+    # Background shells can pass SIG_IGN through exec. Exercise a foreground Ctrl-C.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        watcher = subprocess.Popen(
+            [
+                str(cli.executable),
+                "--verbose",
+                "watch",
+                "--library",
+                str(source),
+                "--interval",
+                "0.05",
+                "--debounce",
+                "0.05",
+                "--iterations",
+                "600",
+            ],
+            env=cli.environment,
+            cwd=cli.cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    cli.requests.append({"command": "watch", "pages": []})
+    try:
+        ready = event()
+        assert ready["event"] == "ready"
+        _, first = render("first.png", ready["snapshot_id"])
+        assert first.pixel(60, 30)[:3] == (255, 0, 0)
+
+        # The writer remains open. These changes are committed to the native WAL,
+        # while the projection and PDF attachment stay unchanged.
+        store.write(_stroke(0, offset_y=110))
+        moved_event = event()
+        assert moved_event["event"] == "updated"
+        assert moved_event["snapshot_id"] != ready["snapshot_id"]
+        assert moved_event["capture_stats"]["cache_reused_files"] >= 2
+        _, moved = render("moved.png", moved_event["snapshot_id"])
+        assert moved.pixel(60, 30)[:3] == (255, 255, 255)
+        assert moved.pixel(60, 90)[:3] == (255, 0, 0)
+
+        store.write(_stroke(0, erased=True))
+        erased_event = event()
+        assert erased_event["event"] == "updated"
+        assert erased_event["snapshot_id"] != moved_event["snapshot_id"]
+        erased_result, erased = render("erased.png", erased_event["snapshot_id"])
+        assert erased_result["native_annotations"]["erased_objects"] == 1
+        assert erased_result["native_annotations"]["rendered_strokes"] == 0
+        assert erased_result["includes_handwriting"] is False
+        assert erased.pixel(60, 30)[:3] == (255, 255, 255)
+        assert erased.pixel(60, 90)[:3] == (255, 255, 255)
+        generations = [
+            path
+            for path in (cli.cache / "snapshots").iterdir()
+            if path.is_dir() and not path.name.startswith(".")
+        ]
+        assert len(generations) == 1
+    finally:
+        watcher.send_signal(signal.SIGINT)
+        try:
+            stdout, stderr = watcher.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            watcher.kill()
+            watcher.communicate()
+            raise
+    assert watcher.returncode == 130, (watcher.returncode, stdout, stderr)
+    assert stdout == ""
+    assert stderr == ""
+    assert not list((cli.cache / "snapshots").glob(".staging-*"))
+    assert not list(cli.scratch.iterdir())
+
+
+def test_study_pdf_fallback_and_registered_page_order(study_cli: StudyCLI) -> None:
+    cli = study_cli
+    source = _create_snapshot(cli.root / "generated-view", with_fts=False).library_dir
+    captured = cli.sync(source)
+    before = _preserved(source, captured)
+    snapshot = captured["snapshot_id"]
+    query = ["fallback", "--notebook", "doc-hostile"]
+    failed = cli.call(["search", *query], snapshot=snapshot, error="operation_failed")
+    detail = failed["error"]["details"]["coverage_detail"]
+    assert any("scan-pdfs" in step for step in detail["next_steps"])
+    scan = cli.call(["scan-pdfs", *query], snapshot=snapshot)
+    assert [(hit["page"], hit["source"]) for hit in scan["hits"]] == [(3, "pdf")]
+    assert "fallback" in scan["hits"][0]["text"]
+    assert scan["scan_complete"] is True
+    assert scan["coverage_complete"] is False
+    assert {issue["page"] for issue in scan["extraction_issues"]} == {1, 2}
+
+    reference = cli.root / "reference.pdf"
+    with fitz.open() as pdf:
+        for number in range(1, 4):
+            pdf.new_page().insert_text((50, 50), f"Generated mark {number}")
+        pdf.save(reference)
+    registered = cli.call(["attach-pdf", "doc-hostile", str(reference)], snapshot=snapshot)
+    assert registered["registered"] is True
+    assert registered["warnings"]
+    output = cli.root / "selection.pdf"
+    args = [
+        "export",
+        "doc-hostile",
+        "--layer",
+        "annotated",
+        "--pages",
+        "3,1",
+        "--output",
+        str(output),
+    ]
+    exported = cli.call(args, snapshot=snapshot, pages=[3, 1])
+    assert exported["annotation_status"] == "user-provided-unverified"
+    assert exported["includes_handwriting"] is None
+    assert exported["warnings"]
+    with fitz.open(output) as pdf:
+        assert [page.get_text().strip() for page in pdf] == ["Generated mark 3", "Generated mark 1"]
+    original = output.read_bytes()
+    duplicate = cli.call(args, snapshot=snapshot, error="operation_failed", pages=[3, 1])
+    assert "overwrite" in duplicate["error"]["message"]
+    assert output.read_bytes() == original
+    _assert_preserved(cli, source, captured, before)
+
+
+def test_captured_cli_search_snippet_keeps_unicode_casefold_match_and_cache_readonly(
+    study_cli: StudyCLI,
+) -> None:
+    source = _create_snapshot(study_cli.root / "generated-view").library_dir
+    long_text = "ß" * 250 + " MATCH unicode-offset-marker " + "tail " * 30
+    with sqlite3.connect(source / "Databases" / "fts.sqlite") as database:
+        database.execute(
+            "INSERT INTO annotation_text_content "
+            "(text_id, page_id, text, engine_type, priority) VALUES (?, ?, ?, ?, ?)",
+            (900, "page-02", long_text, "generated-engine", "primary"),
+        )
+
+    capture = study_cli.sync(source)
+    before = _preserved(source, capture)
+    cache_before = _manifest(study_cli.cache)
+    folder = study_cli.call(["--verbose", "ls", "--folder", "Shared A/Nested"])
+    assert folder["snapshot"] == capture["snapshot_id"]
+    resolved = study_cli.call(
+        ["--verbose", "info", "Shared A/Nested/quote ' ; DROP TABLE documents;--"]
+    )
+    assert resolved["id"] == "doc-hostile"
+    assert resolved["snapshot"] == capture["snapshot_id"]
+    pages = study_cli.call(["--verbose", "pages", "doc-hostile"])
+    assert pages["pages"][0]["id"] == "page-02"
+    assert pages["snapshot"] == capture["snapshot_id"]
+    read = study_cli.call(
+        ["--verbose", "read", "doc-hostile", "--page", "1", "--source", "handwriting"],
+        pages=[1],
+    )
+    assert any(part["text"] == long_text for part in read["pages"][0]["parts"])
+    assert read["snapshot"] == capture["snapshot_id"]
+    search = study_cli.call(
+        [
+            "--verbose",
+            "search",
+            "MATCH",
+            "--notebook",
+            "doc-hostile",
+            "--source",
+            "handwriting",
+        ],
+    )
+    assert len(search["hits"]) == 1
+    assert "MATCH" in search["hits"][0]["text"]
+    assert search["hits"][0]["snippet"] is True
+    assert search["snapshot"] == capture["snapshot_id"]
+
+    _assert_preserved(study_cli, source, capture, before)
+    assert _manifest(study_cli.cache) == cache_before
+
+
+@pytest.mark.parametrize(
+    ("pdf_rotation", "turns", "cropped", "origin_x"),
+    [
+        (90, 0, False, 0),
+        (180, 0, False, 0),
+        (270, 0, False, 10),
+        (0, 0, True, 0),
+        (0, 1, False, 0),
+        (0, 2, False, 0),
+        (0, 3, False, 0),
+        (90, 1, True, 0),
+        (270, 1, True, 10),
+    ],
+)
+def test_native_bundle_and_export_align_ink_with_crop_and_rotation(
+    generated_source: tuple[Path, GeneratedNativeStore],
+    study_cli: StudyCLI,
+    pdf_rotation: int,
+    turns: int,
+    cropped: bool,
+    origin_x: int,
+) -> None:
+    source, store = generated_source
+    store.close()
+    if turns:
+        # Field 1 is the quarter-turn enum. Field 2 holds write metadata.
+        with sqlite3.connect(source / "Databases" / "projection.sqlite") as db:
+            db.execute("ALTER TABLE pages ADD COLUMN lww_rotation BLOB")
+            db.execute("UPDATE pages SET lww_rotation = X'12020801'")
+            db.execute(
+                "UPDATE pages SET lww_rotation = ? WHERE id = ?",
+                (bytes((8, turns, 18, 2, 8, 1)), PAGE_IDS[0]),
+            )
+    attachment = source / "Attachments" / "generated.pdf"
+    width, height = (180, 240) if pdf_rotation in (90, 270) else (240, 180)
+    margin = 30 if cropped else 0
+    media = fitz.Rect(origin_x, 0, width + origin_x + margin, height + margin)
+    rotation = (pdf_rotation + 90 * turns) % 360
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=media.width, height=media.height)
+        page.set_mediabox(media)
+        if cropped:
+            page.set_cropbox(fitz.Rect(origin_x + 6, 17, origin_x + 6 + width, 17 + height))
+        crop = page.cropbox
+        page.draw_rect((5, 8, 19, 25), color=None, fill=(0, 1, 0))
+        page.set_rotation(pdf_rotation)
+        pdf.new_page(width=240, height=180)
+        pdf.save(attachment)
+        page = pdf[0]
+        page.set_rotation(rotation)
+        marker = fitz.Point(10, 12) * page.rotation_matrix
+        background = page.get_pixmap()
+    captured = study_cli.sync(source)
+    before = _preserved(source, captured)
+    snapshot = captured["snapshot_id"]
+    probe = study_cli.call(["pages", NOTEBOOK], fields="number,rotation", snapshot=snapshot)
+    assert probe["pages"][0] == {"number": 1, "rotation": 90 * turns}
+
+    ink_x, ink_y = [(60, 30), (150, 60), (180, 150), (30, 180)][turns]
+    bundle = study_cli.bundle([1], snapshot, output=study_cli.root / "bundle")
+    evidence = bundle["page_evidence"][0]
+    assert evidence["includes_handwriting"] is True
+    assert evidence["native_annotations"]["rendered_strokes"] == 1
+    rendered = fitz.Pixmap(evidence["image"])
+    assert (rendered.width, rendered.height) == (background.width, background.height)
+    assert background.pixel(ink_x, ink_y) == (255, 255, 255)
+    assert rendered.pixel(ink_x, ink_y) == (255, 0, 0)
+    assert background.pixel(int(marker.x), int(marker.y)) == (0, 255, 0)
+    assert rendered.pixel(int(marker.x), int(marker.y)) == (0, 255, 0)
+
+    output_pdf = study_cli.root / "rotated.pdf"
+    study_cli.call(
+        ["export", NOTEBOOK, "--pages", "1", "--output", str(output_pdf)],
+        snapshot=snapshot,
+        pages=[1],
+    )
+    with fitz.open(output_pdf) as pdf:
+        assert pdf[0].rotation == rotation
+        assert pdf[0].mediabox == media
+        assert pdf[0].cropbox == crop
+        assert pdf[0].get_pixmap().samples == rendered.samples
+    _assert_preserved(study_cli, source, captured, before)
 
 
 def test_study_export_discuss_edit_refresh_selected_pages(

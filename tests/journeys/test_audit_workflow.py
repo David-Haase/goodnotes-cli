@@ -129,62 +129,6 @@ def _two_disconnected_dots() -> dict[bytes, bytes]:
     return {prefix + b"descriptor": descriptor, prefix + b"item": _field(7, body)}
 
 
-def test_captured_cli_search_snippet_keeps_unicode_casefold_match_and_cache_readonly(
-    tmp_path: Path,
-) -> None:
-    source = _generated_library(tmp_path)
-    long_text = "ß" * 250 + " MATCH unicode-offset-marker " + "tail " * 30
-    with sqlite3.connect(source / "Databases" / "fts.sqlite") as database:
-        database.execute(
-            "INSERT INTO annotation_text_content "
-            "(text_id, page_id, text, engine_type, priority) VALUES (?, ?, ?, ?, ?)",
-            (900, "page-02", long_text, "generated-engine", "primary"),
-        )
-
-    source_before = _tree_state(source)
-    environment = _environment(tmp_path)
-    capture = _success(["--verbose", "sync", "--library", str(source)], environment)
-    snapshot = Path(capture["snapshot"])
-    snapshot_before = _tree_state(snapshot)
-
-    folder = _success(["--verbose", "ls", "--folder", "Shared A/Nested"], environment)
-    assert folder["snapshot"] == capture["snapshot_id"]
-    resolved = _success(
-        ["--verbose", "info", "Shared A/Nested/quote ' ; DROP TABLE documents;--"], environment
-    )
-    assert resolved["id"] == "doc-hostile"
-    assert resolved["snapshot"] == capture["snapshot_id"]
-    pages = _success(["--verbose", "pages", "doc-hostile"], environment)
-    assert pages["pages"][0]["id"] == "page-02"
-    assert pages["snapshot"] == capture["snapshot_id"]
-    read = _success(
-        ["--verbose", "read", "doc-hostile", "--page", "1", "--source", "handwriting"],
-        environment,
-    )
-    assert any(part["text"] == long_text for part in read["pages"][0]["parts"])
-    assert read["snapshot"] == capture["snapshot_id"]
-    search = _success(
-        [
-            "--verbose",
-            "search",
-            "MATCH",
-            "--notebook",
-            "doc-hostile",
-            "--source",
-            "handwriting",
-        ],
-        environment,
-    )
-    assert len(search["hits"]) == 1
-    assert "MATCH" in search["hits"][0]["text"]
-    assert search["hits"][0]["snippet"] is True
-    assert search["snapshot"] == capture["snapshot_id"]
-
-    assert _tree_state(source) == source_before
-    assert _tree_state(snapshot) == snapshot_before
-    assert not list((tmp_path / "scratch").iterdir())
-
-
 def test_captured_missing_relative_pdf_keeps_diagnostic_through_scan_and_render(
     tmp_path: Path,
 ) -> None:

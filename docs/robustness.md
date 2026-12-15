@@ -39,7 +39,7 @@ Unknown visibility, geometry, transforms, versions, and records remain unknown o
 | --- | --- |
 | [test_annotations.py](../tests/native/test_annotations.py), [test_decoders.py](../tests/native/test_decoders.py) | Observed schemas, malformed input, and bounded decoding. |
 | [test_native.py](../tests/native/test_native.py), [test_native_assets.py](../tests/native/test_native_assets.py), [test_native_rendering.py](../tests/rendering/test_native_rendering.py) | Scratch safety, copied image bindings, raster validation, and drawing. |
-| [test_native_workflow.py](../tests/journeys/test_native_workflow.py) | Generated RocksDB updates, read-only behavior, watch, rendering, retention, pruning, and SIGINT. Requires optional engine; macOS CI makes it mandatory. |
+| [Native workflows](../tests/journeys/test_native_workflow.py) and [study journeys](../tests/journeys/test_study_journeys.py) | Read-only behavior, rendering and retention. The selected executable watches generated RocksDB edits, publishes updated views, prunes old copies and exits on SIGINT. macOS CI requires the native engine. |
 
 ## Readers and output boundaries
 
