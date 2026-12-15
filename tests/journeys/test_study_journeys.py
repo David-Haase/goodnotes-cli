@@ -633,26 +633,31 @@ def test_watch_refreshes_native_wal_edits_moves_and_erasure_without_manual_sync(
         cli.stdout_bytes += len(line.encode())
         return json.loads(line)
 
-    watcher = subprocess.Popen(
-        [
-            str(cli.executable),
-            "--verbose",
-            "watch",
-            "--library",
-            str(source),
-            "--interval",
-            "0.05",
-            "--debounce",
-            "0.05",
-            "--iterations",
-            "600",
-        ],
-        env=cli.environment,
-        cwd=cli.cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    # Background shells can pass SIG_IGN through exec. Exercise a foreground Ctrl-C.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        watcher = subprocess.Popen(
+            [
+                str(cli.executable),
+                "--verbose",
+                "watch",
+                "--library",
+                str(source),
+                "--interval",
+                "0.05",
+                "--debounce",
+                "0.05",
+                "--iterations",
+                "600",
+            ],
+            env=cli.environment,
+            cwd=cli.cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
     cli.requests.append({"command": "watch", "pages": []})
     try:
         ready = event()
