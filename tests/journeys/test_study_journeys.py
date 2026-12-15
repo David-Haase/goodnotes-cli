@@ -82,10 +82,13 @@ class StudyCLI:
         *,
         snapshot: str | None = None,
         fields: str | None = None,
+        sandbox: Path | None = None,
         error: str | None = None,
         pages: list[int] | None = None,
     ) -> dict[str, Any]:
         prefix = ["--expect-snapshot", snapshot] if snapshot else []
+        if sandbox is not None:
+            prefix.extend(["--sandbox", str(sandbox)])
         if fields is not None:
             prefix.extend(["--fields", fields])
         result = subprocess.run(
@@ -552,6 +555,96 @@ def _compare_schema_page(
         background_page=page,
         pixel_tolerance=0.1,
     )
+
+
+def test_study_standalone_snapshot_and_watched_cache_are_independent(study_cli: StudyCLI) -> None:
+    cli = study_cli
+    source = _create_snapshot(cli.root / "generated-view").library_dir
+    before = _manifest(source)
+    schema = cli.call(["schema", "snapshot"])
+    assert schema["command"] == "snapshot"
+    assert [arg["name"] for arg in schema["arguments"]] == ["library", "destination"]
+    access = cli.call(["doctor", "--access-only", "--library", str(source)])
+    assert access["scope"] == "filesystem-access"
+    assert Path(access["library"]).samefile(source)
+    assert not cli.cache.exists()
+
+    saved = cli.root / "saved"
+    capture = cli.call(["snapshot", str(source), str(saved)])
+    assert capture["status"] == "ready"
+    assert Path(capture["snapshot"]).samefile(saved)
+    assert not cli.cache.exists()
+    frozen = _manifest(saved)
+    projection = Path("Databases/projection.sqlite")
+    assert not (saved / "Library" / projection).samefile(source / projection)
+    assert _manifest(source) == before
+
+    # Only the generated writer edits the fixture between the two captures.
+    with sqlite3.connect(source / projection) as database:
+        database.execute("UPDATE documents SET name = 'After edit' WHERE id = 'doc-a'")
+    edited = _manifest(source)
+    event = cli.call(
+        ["--verbose", "watch", "--library", str(source), "--iterations", "2", "--interval", "0.05"]
+    )
+    assert event["event"] == "ready"
+    assert event["iteration"] == 1
+    arguments = ["tree", "--folder", "Shared A"]
+    active = cli.call(arguments, snapshot=event["snapshot_id"])
+    archived = cli.call(arguments, sandbox=saved)
+    assert active["snapshot"] == event["snapshot_id"]
+    assert archived["snapshot"] != active["snapshot"]
+    assert {row["id"]: row["name"] for row in active["items"]}["doc-a"] == "After edit"
+    assert {row["id"]: row["name"] for row in archived["items"]}["doc-a"] == "same"
+    assert _manifest(source) == edited
+    assert _manifest(saved) == frozen
+
+
+def test_study_pdf_fallback_and_registered_page_order(study_cli: StudyCLI) -> None:
+    cli = study_cli
+    source = _create_snapshot(cli.root / "generated-view", with_fts=False).library_dir
+    captured = cli.sync(source)
+    before = _preserved(source, captured)
+    snapshot = captured["snapshot_id"]
+    query = ["fallback", "--notebook", "doc-hostile"]
+    failed = cli.call(["search", *query], snapshot=snapshot, error="operation_failed")
+    detail = failed["error"]["details"]["coverage_detail"]
+    assert any("scan-pdfs" in step for step in detail["next_steps"])
+    scan = cli.call(["scan-pdfs", *query], snapshot=snapshot)
+    assert [(hit["page"], hit["source"]) for hit in scan["hits"]] == [(3, "pdf")]
+    assert scan["scan_complete"] is True
+    assert scan["coverage_complete"] is False
+    assert {issue["page"] for issue in scan["extraction_issues"]} == {1, 2}
+
+    reference = cli.root / "reference.pdf"
+    with fitz.open() as pdf:
+        for number in range(1, 4):
+            pdf.new_page().insert_text((50, 50), f"Generated mark {number}")
+        pdf.save(reference)
+    registered = cli.call(["attach-pdf", "doc-hostile", str(reference)], snapshot=snapshot)
+    assert registered["registered"] is True
+    assert registered["warnings"]
+    output = cli.root / "selection.pdf"
+    args = [
+        "export",
+        "doc-hostile",
+        "--layer",
+        "annotated",
+        "--pages",
+        "3,1",
+        "--output",
+        str(output),
+    ]
+    exported = cli.call(args, snapshot=snapshot, pages=[3, 1])
+    assert exported["annotation_status"] == "user-provided-unverified"
+    assert exported["includes_handwriting"] is None
+    assert exported["warnings"]
+    with fitz.open(output) as pdf:
+        assert [page.get_text().strip() for page in pdf] == ["Generated mark 3", "Generated mark 1"]
+    original = output.read_bytes()
+    duplicate = cli.call(args, snapshot=snapshot, error="operation_failed", pages=[3, 1])
+    assert "overwrite" in duplicate["error"]["message"]
+    assert output.read_bytes() == original
+    _assert_preserved(cli, source, captured, before)
 
 
 def test_captured_cli_search_snippet_keeps_unicode_casefold_match_and_cache_readonly(

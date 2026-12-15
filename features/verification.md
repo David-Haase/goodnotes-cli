@@ -6,16 +6,21 @@ CI checks that pytest collects the selectors in the last column.
 
 ## Through the selected executable
 
-These scenarios run in [generated acceptance](../docs/verification.md) against the checkout or the selected installation. Use the runner with `--cli` for claims about a particular installation.
+These scenarios run in [generated acceptance](../docs/verification.md) against the checkout or the selected installation. Use the runner with `--cli` for claims about a particular installation. To audit command coverage, compare the keys of `commands` and `advanced_commands` from that executable's `schema` with the distinct commands in `journey_metrics.journeys[].requests[]`. Check the assertions too. A recorded call alone establishes no behavior.
 
 | Behavior | Observable result | Pytest selector |
 | --- | --- | --- |
+| Schema, doctor, snapshot, watch and tree | The snapshot arguments match the command. Access checks and standalone capture leave no active cache. A bounded watch sees a later rename while the saved copy keeps the original name. | `tests/journeys/test_study_journeys.py::test_study_standalone_snapshot_and_watched_cache_are_independent` |
+| Scan PDFs, attach a PDF and export | Without an index, a scan finds the matching page and flags incomplete coverage. The annotated export preserves the requested order, warns that ink is unverified and refuses overwrite. | `tests/journeys/test_study_journeys.py::test_study_pdf_fallback_and_registered_page_order` |
 | Browse, resolve, read and search | The same snapshot serves the folder, document, page and handwriting hit. The excerpt keeps the match after Unicode expansion. | `tests/journeys/test_study_journeys.py::test_captured_cli_search_snippet_keeps_unicode_casefold_match_and_cache_readonly` |
 | Export, edit, refresh and bundle | The saved PDF stays unchanged. New page evidence reflects the edit. | `tests/journeys/test_study_journeys.py::test_study_export_discuss_edit_refresh_selected_pages` |
 | Page movement, deletion and expiry | A stale generation fails. Stable IDs follow moves and expired images can be regenerated. | `tests/journeys/test_study_journeys.py::test_study_stable_identity_stale_snapshot_deleted_page_and_expired_artifact` |
 | Cropped and rotated pages | Ink and the background marker land on independent coordinates. The exported PDF keeps its boxes and matches the bundle pixels. | `tests/journeys/test_study_journeys.py::test_native_bundle_and_export_align_ink_with_crop_and_rotation` |
 | Native shapes and images | Compare actual marks against independently drawn references, including small details. | `tests/journeys/test_study_journeys.py::test_study_supported_native_schema_matrix_matches_independent_references` |
 | Mixed native support | Preserve the supported marks and report partial coverage. | `tests/journeys/test_study_journeys.py::test_study_unsupported_native_variants_keep_partial_mixed_page_output` |
+| Partial bundle and failed publication | A failed image retains text and page context. A request with no usable images leaves no output. | `tests/journeys/test_study_journeys.py::test_study_unsupported_only_native_variants_fail_with_page_context_and_cleanup` |
+| Native image metadata | Render, export and cached bundle preserve the missing-field warning. | `tests/journeys/test_study_journeys.py::test_study_omitted_image_field_6_metadata_survives_render_export_and_cached_bundle` |
+| Ellipse | The expected region contains ink. The bundle reports a rendered path and retains partial coverage. | `tests/journeys/test_study_journeys.py::test_study_supported_ellipse_control_renders_through_installed_cli` |
 | Unavailable visual evidence | A native request cannot silently succeed with only a background. | `tests/journeys/test_study_journeys.py::test_study_visual_evidence_never_silently_falls_back` |
 
 ## Additional checks
